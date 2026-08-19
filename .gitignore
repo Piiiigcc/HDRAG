@@ -1,0 +1,49 @@
+# Credentials and editor state
+.env
+.venv/
+.DS_Store
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Restricted configuration and local data
+configs/local.yaml
+configs/*.local.yaml
+configs/private*.yaml
+data/**
+!data/README.md
+!data/input/
+!data/input/.gitkeep
+
+# Dataset and model file formats
+*.csv
+*.tsv
+*.xls
+*.xlsx
+*.parquet
+*.feather
+*.jsonl
+*.ndjson
+*.sqlite
+*.sqlite3
+*.db
+*.npy
+*.npz
+*.pkl
+*.pickle
+*.joblib
+*.mat
+*.h5
+*.hdf5
+
+# Generated artifacts
+outputs/
+cache/
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.safetensors

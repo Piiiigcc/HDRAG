@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hdrag-methodology"
+version = "0.1.0"
+description = "HDRAG methodology, experiment pipeline, and reproducibility toolkit"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "joblib>=1.4,<2",
+  "matplotlib>=3.9,<4",
+  "networkx>=3.3,<4",
+  "numpy>=2.0,<3",
+  "openpyxl>=3.1,<4",
+  "pandas>=2.2,<3",
+  "pydantic>=2.8,<3",
+  "PyYAML>=6.0,<7",
+  "scikit-learn>=1.5,<2",
+  "scipy>=1.13,<2",
+  "seaborn>=0.13,<1",
+  "tiktoken>=0.8,<1",
+]
+
+[project.optional-dependencies]
+embeddings = ["sentence-transformers>=3.0,<6", "umap-learn>=0.5.7,<1"]
+llm = ["openai>=1.60,<3", "python-dotenv>=1.0,<2"]
+bert = ["accelerate>=1.0,<2", "torch>=2.4,<3", "transformers>=4.46,<6"]
+dev = ["pytest>=8.3,<9", "pytest-cov>=5,<8"]
+all = [
+  "accelerate>=1.0,<2",
+  "openai>=1.60,<3",
+  "python-dotenv>=1.0,<2",
+  "sentence-transformers>=3.0,<6",
+  "torch>=2.4,<3",
+  "transformers>=4.46,<6",
+  "umap-learn>=0.5.7,<1",
+]
+
+[project.scripts]
+hdrag = "hdrag.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+testpaths = ["tests"]
