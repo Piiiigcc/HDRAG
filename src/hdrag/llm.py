@@ -9,6 +9,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from .config import Config
 from .types import LLMResult
@@ -31,6 +32,19 @@ def resolve_model_id(model: dict[str, Any]) -> str:
     if not model_id:
         raise RuntimeError("The external API model ID is empty")
     return model_id
+
+
+def validate_sampling_compatibility(model: dict[str, Any]) -> None:
+    """Reject an unsupported native request before credentials or a network call."""
+    enabled = model.get("send_sampling_parameters", True)
+    if not isinstance(enabled, bool):
+        raise ValueError("send_sampling_parameters must be an explicit boolean")
+    model_id = resolve_model_id(model)
+    endpoint = resolve_base_url(model)
+    native = model.get("backend") == "openai" and (not endpoint or urlparse(endpoint).hostname == "api.openai.com")
+    original_reasoning_model = re.fullmatch(r"gpt-5(?:-mini|-nano)?(?:-\d{4}-\d{2}-\d{2})?", model_id)
+    if enabled and native and original_reasoning_model:
+        raise ValueError("This native model endpoint does not support the requested temperature/top_p controls; no request was sent")
 
 
 def _json_schema(purpose: str) -> dict[str, Any]:
@@ -108,6 +122,7 @@ class LLMBackend(ABC):
 
 class OpenAIBackend(LLMBackend):
     def __init__(self, model: dict[str, Any], common: dict[str, Any]) -> None:
+        validate_sampling_compatibility(model)
         try:
             from openai import OpenAI
         except ImportError as exc:
@@ -126,6 +141,9 @@ class OpenAIBackend(LLMBackend):
         self.aggregation_temperature = float(common.get("aggregation_temperature", 0.1))
         self.aggregation_max_output_tokens = int(common.get("aggregation_max_output_tokens", 1200))
         self.model_config = model
+        self.send_sampling_parameters = model.get("send_sampling_parameters", True)
+        if not isinstance(self.send_sampling_parameters, bool):
+            raise ValueError("send_sampling_parameters must be an explicit boolean")
 
     def generate(self, system: str, user: str, purpose: str) -> tuple[str, int | None, int | None, dict[str, Any]]:
         temperature = self.aggregation_temperature if purpose == "summary" else self.temperature
@@ -140,7 +158,7 @@ class OpenAIBackend(LLMBackend):
                 "max_output_tokens": maximum,
                 **self.model_config.get("responses_options", {}),
             }
-            if self.model_config.get("send_sampling_parameters", True):
+            if self.send_sampling_parameters:
                 kwargs.update({"temperature": temperature, "top_p": self.top_p})
             if purpose != "summary" and self.model_config.get("structured_output") == "json_schema":
                 kwargs["text"] = {
@@ -161,7 +179,7 @@ class OpenAIBackend(LLMBackend):
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             "max_tokens": maximum,
         }
-        if self.model_config.get("send_sampling_parameters", True):
+        if self.send_sampling_parameters:
             kwargs.update({"temperature": temperature, "top_p": self.top_p})
         if purpose != "summary" and self.model_config.get("structured_output") == "json_object":
             kwargs["response_format"] = {"type": "json_object"}
@@ -192,12 +210,12 @@ class LLMClient:
 
     @staticmethod
     def _write_cache_atomically(path: Path, value: dict[str, Any]) -> None:
-        staging_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        temporary = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
-            write_json(staging_path, value)
-            os.replace(staging_path, path)
+            write_json(temporary, value)
+            os.replace(temporary, path)
         finally:
-            staging_path.unlink(missing_ok=True)
+            temporary.unlink(missing_ok=True)
 
     def generate(self, system: str, user: str, purpose: str, cache_key: str | None = None) -> LLMResult:
         key = stable_hash(self.model_id, self.endpoint_id, purpose, system, user, cache_key or "", length=40)

@@ -68,7 +68,7 @@ def summarize_result_tables(config: Config, metric_paths: Iterable[str | Path]) 
             "source_artifacts": [
                 {"file_name": path.name, "sha256": file_sha256(path)} for path in paths
             ],
-            "aggregation": "mean and standard deviation across independent runs",
+            "aggregation": "mean and sample standard deviation across independent runs",
         },
     )
     return main_path, iteration_path

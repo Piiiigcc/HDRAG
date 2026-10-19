@@ -19,6 +19,7 @@ from .metrics import attach_what_scores, normalize_prediction, summarize_predict
 from .prompts import classification_prompt, forced_generation_prompt
 from .provenance import normalize_evidence_status
 from .retrieval import HDRAGRetriever
+from .raptor import load_or_build_raptor_knowledge
 from .types import RetrievalItem
 from .utils import append_jsonl, ensure_dir, environment_metadata, file_sha256, read_json, stable_hash, write_json
 
@@ -54,8 +55,9 @@ def _call_pair(
     contexts: list[RetrievalItem],
     force_generation: bool,
     cache_namespace: str,
+    application_name: str | None = None,
 ) -> dict[str, Any]:
-    system, user = classification_prompt(review, contexts)
+    system, user = classification_prompt(review, contexts, application_name=application_name)
     prediction = client.generate(system, user, "classification", cache_key=f"{cache_namespace}:{review_id}:classification")
     normalized = normalize_prediction(prediction.parsed)
     forced_result = None
@@ -95,8 +97,12 @@ def _prediction_row(
         else "none" if pred["has_requirement"] == "no" else "invalid"
     )
     selected = trace["selected"]
-    prompt_tokens = (prediction.prompt_tokens or 0) + ((forced_result.prompt_tokens or 0) if forced_result else 0)
-    completion_tokens = (prediction.completion_tokens or 0) + ((forced_result.completion_tokens or 0) if forced_result else 0)
+    calls = [prediction] + ([forced_result] if forced_result else [])
+    def recorded_total(field: str) -> int | None:
+        values = [getattr(result, field) for result in calls]
+        return None if any(value is None for value in values) else sum(values)
+    prompt_tokens = recorded_total("prompt_tokens")
+    completion_tokens = recorded_total("completion_tokens")
     total_elapsed = prediction.elapsed_seconds + (forced_result.elapsed_seconds if forced_result else 0.0)
     return {
         "review_id": source["review_id"],
@@ -171,7 +177,10 @@ def run_experiment(
     history, test, logs = load_frozen_data(config)
     retrieval_embedder = retrieval_embedder or create_embedder(config, "retrieval")
     evaluation_embedder = evaluation_embedder or create_embedder(config, "evaluation")
-    knowledge = knowledge or load_or_build_static_knowledge(config, history, logs)
+    if method == "raptor":
+        knowledge = load_or_build_raptor_knowledge(config, history, logs, retrieval_embedder)
+    else:
+        knowledge = knowledge or load_or_build_static_knowledge(config, history, logs)
     if knowledge.embedding_model != retrieval_embedder.name:
         raise RuntimeError(
             f"Knowledge base uses {knowledge.embedding_model}, but retrieval uses {retrieval_embedder.name}; rebuild the knowledge base."
@@ -197,7 +206,7 @@ def run_experiment(
         static_score_matrix = None
         if method == "original_rag":
             static_score_matrix = retriever.original_score_matrix(query_vectors)
-        elif method in {"hierarchical_rag", "dynamic_rag", "hdrag", "hdrag_no_human_feedback"}:
+        elif method in {"static_rag", "raptor", "hierarchical_rag", "dynamic_rag", "hdrag", "hdrag_no_human_feedback"}:
             query_norms = np.maximum(np.linalg.norm(query_vectors, axis=1, keepdims=True), 1e-12)
             knowledge_norms = np.maximum(np.linalg.norm(knowledge.embeddings, axis=1, keepdims=True), 1e-12)
             static_score_matrix = (query_vectors / query_norms) @ (knowledge.embeddings / knowledge_norms).T
@@ -224,6 +233,7 @@ def run_experiment(
                     bool(config["experiments"].get("force_generation_on_ground_truth_positive", True))
                     and source["has_requirement"] == "yes",
                     cache_namespace,
+                    config.get("prompts", {}).get("application_name"),
                 ): str(source["review_id"])
                 for source, contexts, _ in prepared
             }
@@ -238,7 +248,7 @@ def run_experiment(
                 and prediction_row["gt_has_requirement"] == "yes"
                 and prediction_row["pred_label"] != prediction_row["gt_label"]
             )
-            prediction_row["has_prediction_error"] = bool(
+            prediction_row["unique_corrected_sample"] = bool(
                 prediction_row["identification_correction"] or prediction_row["classification_correction"]
             )
             rows.append(prediction_row)
@@ -261,20 +271,21 @@ def run_experiment(
         update = retriever.update_after_iteration(group, int(iteration), feedback_enabled)
         updates.append({"iteration": int(iteration), "feedback_enabled": feedback_enabled, **update})
         iteration_rows = pd.DataFrame([row for row in rows if row["iteration"] == int(iteration)])
-        iteration_rows[iteration_rows["has_prediction_error"]].to_csv(
-            output / f"prediction_errors_iteration_{int(iteration)}.csv", index=False
+        iteration_rows[iteration_rows["unique_corrected_sample"]].to_csv(
+            output / f"corrected_samples_iteration_{int(iteration)}.csv", index=False
         )
         correction_rows.append(
             {
                 "iteration": int(iteration),
-                "predictions": len(iteration_rows),
-                "identification_errors": int(iteration_rows["identification_correction"].sum()),
-                "classification_errors": int(iteration_rows["classification_correction"].sum()),
-                "predictions_with_error": int(iteration_rows["has_prediction_error"].sum()),
-                "prediction_error_rate": float(iteration_rows["has_prediction_error"].mean()),
+                "reviewed_outputs": len(iteration_rows),
+                "identification_correction_samples": int(iteration_rows["identification_correction"].sum()),
+                "classification_correction_samples": int(iteration_rows["classification_correction"].sum()),
+                "total_unique_corrected_samples": int(iteration_rows["unique_corrected_sample"].sum()),
+                "correction_rate": float(iteration_rows["unique_corrected_sample"].mean()),
                 "feedback_written_to_dynamic_store": feedback_enabled,
             }
         )
+        pd.DataFrame(rows).to_csv(output / "predictions.partial.csv", index=False)
     predictions = pd.DataFrame(rows).sort_values(["iteration", "date", "review_id"], kind="stable")
     predictions = attach_what_scores(predictions, evaluation_embedder)
     predictions.to_csv(predictions_path, index=False)
@@ -285,6 +296,7 @@ def run_experiment(
         force_ascii=False,
         date_format="iso",
     )
+    (output / "predictions.partial.csv").unlink(missing_ok=True)
     metrics = summarize_predictions(predictions)
     metrics.to_csv(output / "metrics.csv", index=False)
     metrics.to_csv(output / "metrics_by_iteration.csv", index=False)
@@ -298,7 +310,7 @@ def run_experiment(
     leakage_path.unlink(missing_ok=True)
     append_jsonl(trace_path, trace_rows)
     append_jsonl(leakage_path, leakage_rows)
-    pd.DataFrame(correction_rows).to_csv(output / "post_iteration_error_summary.csv", index=False)
+    pd.DataFrame(correction_rows).to_csv(output / "post_iteration_correction_summary.csv", index=False)
     write_json(
         output / "run_metadata.json",
         {
@@ -309,6 +321,8 @@ def run_experiment(
             "wall_seconds": time.perf_counter() - started,
             "environment": environment_metadata(config.root),
             "retrieval_embedding_model": retrieval_embedder.name,
+            "retrieval_embedding_artifact": retrieval_embedder.metadata(),
+            "evaluation_embedding_artifact": evaluation_embedder.metadata(),
             "evaluation_embedding_model": evaluation_embedder.name,
             "model_configuration": {
                 key: config["llm"]["models"][model].get(key)
@@ -319,6 +333,7 @@ def run_experiment(
                     "api_style",
                     "api_key_env",
                     "base_url_env",
+                    "access_date",
                     "structured_output",
                     "send_sampling_parameters",
                 )

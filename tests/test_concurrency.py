@@ -52,9 +52,9 @@ def test_global_request_semaphore_caps_nested_concurrency(tmp_path) -> None:
     backend = CountingBackend()
     client = LLMClient(
         backend=backend,
-        model_name="test_model",
-        model_id="test_model",
-        endpoint_id="test_endpoint",
+        model_name="mock",
+        model_id="mock",
+        endpoint_id="mock",
         cache_dir=tmp_path,
         retries=0,
         cache_enabled=False,
@@ -75,9 +75,9 @@ def test_empty_response_is_retried_and_only_valid_result_is_cached(tmp_path) -> 
     backend = EmptyThenValidBackend()
     client = LLMClient(
         backend=backend,
-        model_name="test_model",
-        model_id="test_model",
-        endpoint_id="test_endpoint",
+        model_name="mock",
+        model_id="mock",
+        endpoint_id="mock",
         cache_dir=tmp_path,
         retries=1,
         cache_enabled=True,
@@ -96,9 +96,9 @@ def test_empty_response_is_retried_and_only_valid_result_is_cached(tmp_path) -> 
 def test_exhausted_empty_response_is_not_cached(tmp_path) -> None:
     client = LLMClient(
         backend=EmptyBackend(),
-        model_name="test_model",
-        model_id="test_model",
-        endpoint_id="test_endpoint",
+        model_name="mock",
+        model_id="mock",
+        endpoint_id="mock",
         cache_dir=tmp_path,
         retries=0,
         cache_enabled=True,

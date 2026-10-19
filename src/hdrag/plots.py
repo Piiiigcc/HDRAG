@@ -17,6 +17,8 @@ PALETTE = {
     "supervised_bert": "#56B4E9",
     "structured_prompt": "#999999",
     "original_rag": "#E69F00",
+    "static_rag": "#332288",
+    "raptor": "#44AA99",
     "hierarchical_rag": "#009E73",
     "dynamic_rag": "#CC79A7",
     "hdrag": "#D55E00",
@@ -28,6 +30,8 @@ METHOD_LABELS = {
     "supervised_bert": "Fine-tuned BERT",
     "structured_prompt": "Structured Prompt",
     "original_rag": "Original RAG",
+    "static_rag": "Static RAG",
+    "raptor": "RAPTOR",
     "hierarchical_rag": "Hierarchical RAG",
     "dynamic_rag": "Dynamic RAG",
     "hdrag": "HDRAG",
@@ -52,7 +56,7 @@ def create_publication_figures(config: Config, metric_paths: Iterable[str | Path
     assert_observed_artifacts(paths)
     metrics = pd.concat([pd.read_csv(path) for path in paths], ignore_index=True)
     output = ensure_dir(config.path("project", "output_root") / "figures")
-    sns.set_theme(style="whitegrid", context="paper", font_scale=1.1)
+    sns.set_theme(style="whitegrid", context="paper", font_scale=1.1, font="Times New Roman")
     outputs: list[Path] = []
     overall = metrics[metrics["scope"].eq("overall")].copy()
     if not overall.empty and {"model", "method", "run"}.issubset(overall.columns):
@@ -96,23 +100,20 @@ def create_publication_figures(config: Config, metric_paths: Iterable[str | Path
                 for key, value in PALETTE.items()
                 if key in model_data["method"].unique()
             }
-            fig, ax = plt.subplots(figsize=(7.4, 4.0))
-            sns.lineplot(
-                data=model_data,
-                x="iteration",
-                y="three_class_f1_macro",
-                hue="method_label",
-                style="method_label",
-                markers=True,
-                dashes=False,
-                palette=palette,
-                errorbar="sd",
-                ax=ax,
-            )
-            ax.set(xlabel="Iteration", ylabel="Three-class macro-F1", ylim=(0, 1), xticks=range(1, 9))
-            ax.legend(title=None, frameon=False, bbox_to_anchor=(1.02, 1), loc="upper left")
-            safe_model = str(model).replace("/", "_").replace(" ", "_")
-            base = output / f"iteration_classification_f1_{safe_model}"
-            _save(fig, base)
-            outputs.extend([base.with_suffix(".pdf"), base.with_suffix(".png")])
+            for metric, slug in [("binary_f1_positive", "identification_f1"),
+                                 ("three_class_f1_macro", "classification_f1"),
+                                 ("what_similarity_e2e_mean", "what_similarity")]:
+                plot_data = model_data.dropna(subset=[metric])
+                if plot_data.empty:
+                    continue
+                fig, ax = plt.subplots(figsize=(7.4, 4.0))
+                sns.lineplot(data=plot_data, x="iteration", y=metric,
+                             hue="method_label", style="method_label", markers=True,
+                             dashes=False, palette=palette, errorbar="sd", ax=ax)
+                ax.set(xlabel="Iteration", ylabel=METRIC_LABELS[metric], ylim=(0,1), xticks=sorted(plot_data["iteration"].unique()))
+                ax.legend(title=None, frameon=False, bbox_to_anchor=(1.02,1), loc="upper left")
+                safe_model = str(model).replace("/", "_").replace(" ", "_")
+                base = output / f"iteration_{slug}_{safe_model}"
+                _save(fig, base)
+                outputs.extend([base.with_suffix(".pdf"),base.with_suffix(".png")])
     return outputs

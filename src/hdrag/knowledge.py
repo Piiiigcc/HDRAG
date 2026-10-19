@@ -9,6 +9,7 @@ from typing import Any, Iterable
 
 import numpy as np
 import pandas as pd
+from sklearn.decomposition import PCA
 from sklearn.mixture import GaussianMixture
 
 from .config import Config
@@ -17,7 +18,7 @@ from .llm import LLMClient, create_llm_client, resolve_base_url, resolve_model_i
 from .prompts import summary_prompt
 from .provenance import normalize_evidence_status
 from .types import Entity, Relation
-from .utils import append_jsonl, ensure_dir, file_sha256, read_jsonl, stable_hash, token_count, write_json
+from .utils import ensure_dir, file_sha256, read_jsonl, stable_hash, token_estimate, write_json, append_jsonl, truncate_to_token_budget
 
 
 def review_knowledge_text(row: pd.Series | Any) -> str:
@@ -244,7 +245,10 @@ def _reduce_embeddings(matrix: np.ndarray, config: Config, seed: int) -> tuple[n
         )
         return np.asarray(reducer.fit_transform(matrix), dtype=np.float32), "umap"
     except ImportError as exc:
-        raise RuntimeError("umap-learn is required by the formal hierarchy; install `.[embeddings]`.") from exc
+        if not hierarchy.get("allow_extractive_fallback", False):
+            raise RuntimeError("umap-learn is required by the formal hierarchy; install `.[embeddings]`.") from exc
+        dimensions = min(2, matrix.shape[0] - 1, matrix.shape[1])
+        return PCA(n_components=dimensions, random_state=seed).fit_transform(matrix).astype(np.float32), "pca-smoke-fallback"
 
 
 def _gmm_labels(reduced: np.ndarray, config: Config, seed: int) -> tuple[np.ndarray, dict[str, Any]]:
@@ -262,19 +266,42 @@ def _gmm_labels(reduced: np.ndarray, config: Config, seed: int) -> tuple[np.ndar
             reg_covar=float(hierarchy.get("gmm_reg_covar", 1e-6)),
             random_state=seed,
         )
-        labels = model.fit_predict(reduced)
+        try:
+            model.fit(reduced)
+        except (ValueError, np.linalg.LinAlgError):
+            continue
+        if not model.converged_:
+            continue
+        # Hard assignment is required by the single-parent HDRAG hierarchy.
+        labels = model.predict_proba(reduced).argmax(axis=1)
         counts = np.bincount(labels, minlength=components)
+        bic_value = float(model.bic(reduced))
+        if not np.isfinite(bic_value):
+            continue
         if components == 1 or int(counts.min()) >= minimum:
-            valid.append((float(model.bic(reduced)), model, labels))
+            valid.append((bic_value, model, labels))
     if not valid:
         return np.zeros(reduced.shape[0], dtype=int), {"components": 1, "bic": None, "candidates": maximum}
     bic, model, labels = min(valid, key=lambda value: value[0])
     return labels.astype(int), {"components": int(model.n_components), "bic": bic, "candidates": maximum}
 
 
+def _extractive_summary(texts: list[str], vectors: np.ndarray, max_members: int = 5) -> str:
+    centroid = vectors.mean(axis=0)
+    denominator = np.maximum(np.linalg.norm(vectors, axis=1) * max(float(np.linalg.norm(centroid)), 1e-12), 1e-12)
+    scores = vectors @ centroid / denominator
+    selected = np.argsort(-scores)[:max_members]
+    joined = " ".join(texts[index].replace("\n", " ") for index in selected)
+    return joined[:1400]
+
+
 def _summarize_cluster(
-    texts: list[str], vectors: np.ndarray, config: Config, summary_client: LLMClient, cache_key: str
+    texts: list[str], vectors: np.ndarray, config: Config, summary_client: LLMClient | None, cache_key: str
 ) -> str:
+    if summary_client is None:
+        if not config["hierarchy"].get("allow_extractive_fallback", False):
+            raise RuntimeError("Formal hierarchy summaries require the configured aggregation LLM")
+        return _extractive_summary(texts, vectors)
     return _llm_reduce_summaries(texts, config, summary_client, cache_key)
 
 
@@ -290,14 +317,14 @@ def _llm_reduce_summaries(
     while len(current) > 1 or level == 0:
         batches: list[list[str]] = []
         batch: list[str] = []
-        used = 0
+        used = 128
         for text in current:
-            clipped = text[: budget * 4]
-            cost = token_count(clipped) + 8
+            clipped = truncate_to_token_budget(text, max(1, budget - 136))
+            cost = token_estimate(clipped) + 8
             if batch and (used + cost > budget or len(batch) >= maximum_items):
                 batches.append(batch)
                 batch = []
-                used = 0
+                used = 128
             batch.append(clipped)
             used += cost
         if batch:
@@ -313,6 +340,8 @@ def _llm_reduce_summaries(
             )
             if result.valid_json and result.content.strip():
                 next_level.append(result.content.strip())
+            elif config["hierarchy"].get("allow_extractive_fallback", False):
+                next_level.append(" ".join(values)[:1400])
             else:
                 raise RuntimeError(f"Hierarchy summary generation failed: {result.error or 'empty response'}")
         if len(next_level) == 1:
@@ -331,7 +360,7 @@ def _build_hierarchy(
     embeddings: np.ndarray,
     embedder: TextEmbedder,
     config: Config,
-    summary_client: LLMClient,
+    summary_client: LLMClient | None,
     maximum_layers_override: int | None = None,
 ) -> tuple[list[Entity], np.ndarray, list[dict[str, Any]]]:
     all_entities = list(entities)
@@ -347,7 +376,7 @@ def _build_hierarchy(
     )
     minimum = int(config["hierarchy"].get("min_cluster_size", 10))
     for layer in range(1, maximum_layers + 1):
-        if len(current_entities) < minimum:
+        if len(current_entities) < 2 * minimum:
             break
         parents: list[Entity] = []
         group_stats: list[dict[str, Any]] = []
@@ -357,7 +386,7 @@ def _build_hierarchy(
             key = tuple(sorted(str(value) for value in base_types))
             type_groups.setdefault(key, []).append(position)
         for group_number, (base_types, positions) in enumerate(sorted(type_groups.items())):
-            if len(positions) < minimum:
+            if len(positions) < 2 * minimum:
                 group_stats.append(
                     {"base_types": list(base_types), "input_nodes": len(positions), "summary_nodes": 0, "stopped": "too_small"}
                 )
@@ -366,6 +395,10 @@ def _build_hierarchy(
             reduced, reduction = _reduce_embeddings(group_vectors, config, seed + layer * 100 + group_number)
             labels, model_stats = _gmm_labels(reduced, config, seed + layer * 100 + group_number)
             unique_labels = sorted(np.unique(labels).tolist())
+            if len(unique_labels) <= 1:
+                group_stats.append({"base_types": list(base_types), "input_nodes": len(positions),
+                                    "summary_nodes": 0, "stopped": "single_component", **model_stats})
+                continue
             cluster_payloads: list[tuple[int, list[Entity], np.ndarray, str]] = []
             for label in unique_labels:
                 local_positions = np.flatnonzero(labels == label)
@@ -499,9 +532,11 @@ def build_static_knowledge(
     base_embeddings = embedder.encode([entity.text for entity in entities])
     embedding_seconds = time.perf_counter() - embedding_started
     summary_backend = config["hierarchy"].get("summary_backend")
-    if not summary_backend:
-        raise RuntimeError("hierarchy.summary_backend is required for formal hierarchy construction")
-    summary_client = create_llm_client(config, summary_backend)
+    summary_client: LLMClient | None = None
+    if not config["hierarchy"].get("allow_extractive_fallback", False):
+        if not summary_backend:
+            raise RuntimeError("hierarchy.summary_backend is required for formal hierarchy construction")
+        summary_client = create_llm_client(config, summary_backend)
     hierarchy_started = time.perf_counter()
     all_entities, all_embeddings, layer_stats = _build_hierarchy(
         entities, base_embeddings, embedder, config, summary_client
@@ -525,13 +560,19 @@ def build_static_knowledge(
         "relation_layer_counts": pd.Series([relation.layer for relation in all_relations]).value_counts().sort_index().to_dict(),
         "layer_stats": layer_stats,
         "relation_layer_stats": relation_layer_stats,
-        "summary_backend": summary_backend,
-        "resolved_summary_model_id": resolve_model_id(config["llm"]["models"][summary_backend]),
-        "summary_endpoint_fingerprint": stable_hash(
-            resolve_base_url(config["llm"]["models"][summary_backend]) or "openai-sdk-default",
-            length=24,
+        "summary_backend": summary_backend if summary_client else "extractive-smoke-fallback",
+        "resolved_summary_model_id": (
+            resolve_model_id(config["llm"]["models"][summary_backend]) if summary_client else None
         ),
-        "knowledge_construction_usage": summary_client.usage_records,
+        "summary_endpoint_fingerprint": (
+            stable_hash(
+                resolve_base_url(config["llm"]["models"][summary_backend]) or "openai-sdk-default",
+                length=24,
+            )
+            if summary_client
+            else None
+        ),
+        "knowledge_construction_usage": summary_client.usage_records if summary_client else [],
         "knowledge_signature": knowledge_signature(config),
         "evidence_status": normalize_evidence_status(config.get("project", {}).get("evidence_status")),
         "construction_timing": {

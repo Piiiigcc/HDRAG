@@ -47,3 +47,26 @@ checkpoints/
 *.ckpt
 *.bin
 *.safetensors
+
+# Manuscripts, figures, exports and local audit materials
+*.pdf
+*.docx
+*.pptx
+*.png
+*.jpg
+*.jpeg
+*.svg
+*.zip
+*.tar.gz
+*.log
+verification/
+audit/
+private/
+.env.*
+*.local.yml
+*.local.yaml
+*.private.yaml
+*.private.yml
+build/
+dist/
+*.egg-info/

@@ -27,6 +27,9 @@ from .gate import run_gate_sensitivity, summarize_gate_sensitivity
 from .knowledge import build_static_knowledge, knowledge_directory
 from .pipeline import run_experiment, run_human_loop_off_matrix, run_matrix
 from .plots import create_publication_figures
+from .runtime import estimate_runtime
+from .revision_analysis import (run_interval_analysis, prepare_human_assessment,
+                                summarize_human_assessment, run_correction_resource_analysis)
 from .reporting import assert_paired_review_ids, summarize_result_tables
 from .provenance import assert_observed_artifacts, normalize_evidence_status
 from .utils import ensure_dir, file_sha256, write_json
@@ -55,8 +58,8 @@ def _default_metrics(config: Config) -> list[Path]:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Reproducible HDRAG methodology pipeline")
-    parser.add_argument("--config", required=True)
+    parser = argparse.ArgumentParser(description="Reproducible HDRAG revision experiment pipeline")
+    parser.add_argument("--config", default="configs/default.yaml")
     subparsers = parser.add_subparsers(dest="command", required=True)
     validate = subparsers.add_parser("validate")
     validate.add_argument("--formal", action="store_true")
@@ -79,6 +82,13 @@ def _parser() -> argparse.ArgumentParser:
     supervised.add_argument("--baseline", choices=["svm", "bert", "all"], default="all")
     supervised.add_argument("--force", action="store_true")
     subparsers.add_parser("similarity")
+    for name in ["interval-analysis", "human-assessment-prepare", "correction-resources"]:
+        item = subparsers.add_parser(name)
+        item.add_argument("--predictions", nargs="*", default=[])
+    human_ratings = subparsers.add_parser("human-assessment-summary")
+    human_ratings.add_argument("--ratings", required=True)
+    human_ratings.add_argument("--key", required=True)
+    human_ratings.add_argument("--output", default="outputs/human_assessment")
     for name in ["low-similarity", "bootstrap", "cost", "plots", "retrieval-summary", "retrieval-stages", "duplicate-sensitivity"]:
         item = subparsers.add_parser(name)
         item.add_argument("--predictions", nargs="*", default=[])
@@ -95,6 +105,9 @@ def _parser() -> argparse.ArgumentParser:
     adjudication.add_argument("--input", required=True)
     adjudication.add_argument("--output", default="outputs/analysis/user_story_consistency.csv")
     adjudication.add_argument("--model", default=None)
+    subparsers.add_parser("runtime")
+    smoke = subparsers.add_parser("smoke")
+    smoke.add_argument("--force", action="store_true")
     return parser
 
 
@@ -137,6 +150,16 @@ def main(argv: list[str] | None = None) -> None:
         if args.baseline in {"bert", "all"}:
             for path in run_bert_baselines(config, force=args.force):
                 print(path)
+    elif args.command in {"interval-analysis", "human-assessment-prepare", "correction-resources"}:
+        paths = _paths(args.predictions) if args.predictions else _default_predictions(config)
+        if not paths:
+            raise FileNotFoundError("No metadata-bound observed prediction files supplied")
+        handler = {"interval-analysis": run_interval_analysis,
+                   "human-assessment-prepare": prepare_human_assessment,
+                   "correction-resources": run_correction_resource_analysis}[args.command]
+        print(*handler(config, paths), sep="\n")
+    elif args.command == "human-assessment-summary":
+        print(*summarize_human_assessment(args.ratings, args.key, args.output), sep="\n")
     elif args.command == "similarity":
         print(compute_similarity_audit(config))
     elif args.command in {"low-similarity", "bootstrap", "cost", "retrieval-summary", "retrieval-stages", "duplicate-sensitivity"}:
@@ -162,12 +185,12 @@ def main(argv: list[str] | None = None) -> None:
             summarize_retrieval_stages(frame).to_csv(output, index=False)
             print(output)
             table11, table12 = manuscript_retrieval_tables(frame)
-            table11_path = directory / "table11_retrieval_stages.csv"
-            table12_path = directory / "table12_final_context_composition.csv"
+            table11_path = directory / "direct_retrieval_stages.csv"
+            table12_path = directory / "final_context_composition.csv"
             table11.to_csv(table11_path, index=False)
             table12.to_csv(table12_path, index=False)
             write_json(
-                directory / "table11_12_retrieval_metadata.json",
+                directory / "retrieval_stage_context.metadata.json",
                 {
                     "evidence_status": normalize_evidence_status(
                         config.get("project", {}).get("evidence_status")
@@ -188,7 +211,7 @@ def main(argv: list[str] | None = None) -> None:
                             "anchor",
                             "lca",
                             "intermediate",
-                            "nearest_parent",
+                            "parent_fallback",
                             "relation",
                             "hierarchy",
                         ],
@@ -218,6 +241,17 @@ def main(argv: list[str] | None = None) -> None:
         print(formal_annotation_audit(args.input, args.output))
     elif args.command == "adjudicate-stories":
         print(adjudicate_user_story_consistency(config, args.input, args.output, args.model))
+    elif args.command == "runtime":
+        print(*estimate_runtime(config), sep="\n")
+    elif args.command == "smoke":
+        freeze_data(config)
+        history, _, logs = load_frozen_data(config)
+        knowledge = build_static_knowledge(config, history, logs)
+        knowledge.save(knowledge_directory(config), config=config)
+        for path in run_matrix(config, force=args.force):
+            print(path)
+        print(compute_similarity_audit(config))
+        print(*estimate_runtime(config), sep="\n")
 
 
 if __name__ == "__main__":

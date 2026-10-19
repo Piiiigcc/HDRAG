@@ -13,8 +13,9 @@ from .config import Config
 from .embeddings import TextEmbedder, cosine_scores
 from .knowledge import KnowledgeBase, _build_hierarchy, fixed_original_chunks, review_knowledge_text
 from .llm import create_llm_client
+from .prompts import _context_block
 from .types import Entity, RetrievalItem
-from .utils import stable_hash, token_count, truncate_to_token_budget
+from .utils import stable_hash, token_estimate, truncate_to_token_budget, recorded_usage_total
 
 
 def _top_indices(scores: np.ndarray, top_k: int, threshold: float | None = None) -> list[int]:
@@ -32,15 +33,12 @@ def _top_indices(scores: np.ndarray, top_k: int, threshold: float | None = None)
 
 
 def _deduplicate_and_budget(
-    items: Iterable[RetrievalItem],
-    limit: int,
-    token_budget: int,
+    items: Iterable[RetrievalItem], limit: int, token_budget: int,
     encoding_name: str = "o200k_base",
 ) -> tuple[list[RetrievalItem], list[dict[str, Any]]]:
     result: list[RetrievalItem] = []
     decisions: list[dict[str, Any]] = []
     seen: set[str] = set()
-    used = 0
     for item in items:
         if item.entity_id in seen:
             decisions.append({"entity_id": item.entity_id, "decision": "dropped_duplicate"})
@@ -48,26 +46,32 @@ def _deduplicate_and_budget(
         if len(result) >= limit:
             decisions.append({"entity_id": item.entity_id, "decision": "dropped_item_limit"})
             continue
-        remaining = token_budget - used
-        cost = token_count(item.text, encoding_name)
-        if cost > remaining:
-            if result or remaining <= 0:
+        cost = token_estimate(_context_block([*result, item]), encoding_name)
+        if cost > token_budget:
+            if result:
                 decisions.append({"entity_id": item.entity_id, "decision": "dropped_token_budget"})
                 continue
-            truncated = truncate_to_token_budget(item.text, remaining, encoding_name)
-            item = RetrievalItem(**{**item.to_dict(), "text": truncated})
-            cost = token_count(item.text, encoding_name)
-            if not truncated or cost > remaining:
+            # Count the actual rendered JSON context, including item metadata.
+            empty_item = RetrievalItem(**{**item.to_dict(), "text": ""})
+            overhead = token_estimate(_context_block([empty_item]), encoding_name)
+            allowance = max(0, token_budget - overhead)
+            while allowance > 0:
+                clipped = truncate_to_token_budget(item.text, allowance, encoding_name)
+                candidate = RetrievalItem(**{**item.to_dict(), "text": clipped})
+                if token_estimate(_context_block([candidate]), encoding_name) <= token_budget:
+                    item = candidate
+                    break
+                allowance -= 1
+            else:
                 decisions.append({"entity_id": item.entity_id, "decision": "dropped_token_budget"})
                 continue
             decisions.append({"entity_id": item.entity_id, "decision": "selected_truncated"})
         else:
             decisions.append({"entity_id": item.entity_id, "decision": "selected"})
-        result.append(item)
-        seen.add(item.entity_id)
-        used += cost
-    if used > token_budget:
-        raise AssertionError(f"Retrieved context exceeds token budget: {used}>{token_budget}")
+        result.append(item); seen.add(item.entity_id)
+    # An empty context is serialized as []; budgets below its size are invalid.
+    if token_estimate(_context_block(result), encoding_name) > token_budget:
+        raise ValueError("Context budget is smaller than the rendered empty context")
     return result, decisions
 
 
@@ -183,8 +187,8 @@ class DynamicStore:
             "aggregation_logical_calls": len(self.last_usage),
             "aggregation_api_calls": len(executed_usage),
             "aggregation_cached_calls": len(self.last_usage) - len(executed_usage),
-            "prompt_tokens": sum(int(row.get("prompt_tokens") or 0) for row in executed_usage),
-            "completion_tokens": sum(int(row.get("completion_tokens") or 0) for row in executed_usage),
+            "prompt_tokens": recorded_usage_total((row.get("prompt_tokens") for row in executed_usage), preserve_missing=True),
+            "completion_tokens": recorded_usage_total((row.get("completion_tokens") for row in executed_usage), preserve_missing=True),
             "aggregation_elapsed_seconds": sum(float(row.get("elapsed_seconds") or 0.0) for row in executed_usage),
         }
 
@@ -194,11 +198,13 @@ class DynamicStore:
             self.embeddings = np.empty((0, 0), dtype=np.float32)
             return
         base_vectors = self.embedder.encode([entity.text for entity in self.base_entities])
-        summary_client = create_llm_client(
-            self.config,
-            self.config["hierarchy"]["summary_backend"],
-            request_semaphore=self.request_semaphore,
-        )
+        summary_client = None
+        if not self.config["hierarchy"].get("allow_extractive_fallback", False):
+            summary_client = create_llm_client(
+                self.config,
+                self.config["hierarchy"]["summary_backend"],
+                request_semaphore=self.request_semaphore,
+            )
         entities, vectors, stats = _build_hierarchy(
             self.base_entities,
             base_vectors,
@@ -228,7 +234,7 @@ class DynamicStore:
         self.entities = entities
         self.embeddings = vectors
         self.rebuild_stats = stats
-        self.last_usage = summary_client.usage_records
+        self.last_usage = summary_client.usage_records if summary_client else []
 
 
 class HDRAGRetriever:
@@ -264,7 +270,7 @@ class HDRAGRetriever:
             "dynamic_static_anchor": "anchor",
             "joint_lca": "lca",
             "joint_lca_intermediate": "intermediate",
-            "lca_nearest_parent": "nearest_parent",
+            "lca_parent_fallback": "parent_fallback",
         }.get(source, "hierarchy")
         return RetrievalItem(
             entity_id=entity.entity_id,
@@ -572,8 +578,9 @@ class HDRAGRetriever:
             anchored = self._item(anchor_index, query_similarity, "dynamic_static_anchor")
             anchored.metadata = {**anchored.metadata, "anchor_similarity": float(anchor_scores[position]), "dynamic_entity_id": item.entity_id}
             additions.append(anchored)
-        # Compute one joint n-ary LCA for each base type so every seed follows
-        # the manuscript's common-ancestor tracing rule.
+        # Compute an n-ary LCA, grouped by base type.  The previous pairwise
+        # approximation could return incompatible ancestors for different seed
+        # pairs and did not implement the manuscript's joint tracing rule.
         grouped_ids: dict[str, list[str]] = {}
         for item in static:
             if item.entity_id in self._index_by_id:
@@ -609,12 +616,12 @@ class HDRAGRetriever:
             else:
                 for chain in chains:
                     if len(chain) > 1:
-                        nearest_parent_id = chain[1]
+                        fallback_id = chain[1]
                         additions.append(
                             self._item(
-                                self._index_by_id[nearest_parent_id],
-                                self._entity_score(nearest_parent_id, query_vector, all_scores),
-                                "lca_nearest_parent",
+                                self._index_by_id[fallback_id],
+                                self._entity_score(fallback_id, query_vector, all_scores),
+                                "lca_parent_fallback",
                             )
                         )
         static_ids = {item.entity_id for item in static}
@@ -622,7 +629,7 @@ class HDRAGRetriever:
             "joint_lca": 0,
             "joint_lca_intermediate": 1,
             "dynamic_static_anchor": 2,
-            "lca_nearest_parent": 3,
+            "lca_parent_fallback": 3,
         }
         unique_items: list[RetrievalItem] = []
         seen: set[str] = set()
@@ -655,6 +662,16 @@ class HDRAGRetriever:
         elif method == "original_rag":
             candidates = self.original(vector, static_scores)
             stages["static"] = self._static_stage(vector, static_scores, original=True)
+        elif method == "static_rag":
+            candidates = self.static_direct(vector, static_scores)
+            stages["static"] = self._static_stage(vector, static_scores)
+        elif method == "raptor":
+            scores = cosine_scores(vector, self.knowledge.embeddings) if static_scores is None else static_scores
+            candidates = [self._item(i, float(scores[i]), "raptor")
+                          for i in _top_indices(scores, int(self.config["raptor"].get("top_k", 5)))]
+            for item in candidates:
+                item.metadata["context_category"] = "raptor_tree"
+            stages["static"] = {"collapsed_tree_top_k": _stage_summary(item.similarity for item in candidates)}
         elif method == "hierarchical_rag":
             static_seeds = self.static_direct(vector, static_scores)
             hierarchy_context = self._anchor_and_lca_expansion(
@@ -722,7 +739,7 @@ class HDRAGRetriever:
             "candidate_count": len(candidates),
             "selected_count": len(selected),
             "context_tokenizer": encoding_name,
-            "context_tokens": sum(token_count(item.text, encoding_name) for item in selected),
+            "context_tokens_estimated": token_estimate(_context_block(selected), encoding_name),
             "max_similarity": max((item.similarity for item in selected), default=None),
             "max_gate_score": max((item.gate_score for item in selected if item.gate_score is not None), default=None),
             "selected": [item.to_dict() for item in selected],

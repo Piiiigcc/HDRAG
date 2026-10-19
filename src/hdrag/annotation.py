@@ -47,6 +47,7 @@ def adjudicate_user_story_consistency(
         )
     )
     client = create_llm_client(config, selected_model)
+    model_config = config["llm"]["models"][selected_model]
     rows: list[dict[str, object]] = []
     for record in frame.itertuples(index=False):
         system, user = semantic_consistency_prompt(
@@ -70,6 +71,7 @@ def adjudicate_user_story_consistency(
                 "schema_valid": valid,
                 "model": selected_model,
                 "model_id": client.model_id,
+                "model_access_date": model_config.get("access_date"),
                 "system_prompt_hash": stable_hash(SEMANTIC_CONSISTENCY_SYSTEM_PROMPT, length=64),
                 "prompt_hash": stable_hash(system, user, length=64),
                 "input_row_hash": stable_hash(
@@ -83,7 +85,7 @@ def adjudicate_user_story_consistency(
                 "expert_disagreed_with_model": expert_disagreed,
                 "final_resolution": final_resolution,
                 "resolution_status": resolution_status or (
-                    "review_required" if model_judgment in {"Inconsistent", "Uncertain"} else "not_required"
+                    "pending" if model_judgment in {"Inconsistent", "Uncertain"} else "not_required"
                 ),
                 "evidence_status": normalize_evidence_status(config.get("project", {}).get("evidence_status")),
                 "raw_output": result.content,

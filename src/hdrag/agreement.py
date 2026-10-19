@@ -28,8 +28,8 @@ def krippendorff_alpha_nominal(frame: pd.DataFrame, item_column: str, value_colu
         return float("nan")
     observed = (coincidence.sum() - np.trace(coincidence)) / total
     marginals = coincidence.sum(axis=0)
-    chance_disagreement = (total * total - np.sum(marginals * marginals)) / (total * (total - 1.0))
-    return float(1.0 - observed / chance_disagreement) if chance_disagreement > 0 else float("nan")
+    expected = (total * total - np.sum(marginals * marginals)) / (total * (total - 1.0))
+    return float(1.0 - observed / expected) if expected > 0 else float("nan")
 
 
 def agreement_report(
@@ -58,7 +58,7 @@ def agreement_report(
     }
     for column in value_columns:
         observed = krippendorff_alpha_nominal(frame, item_column, column)
-        bootstrap_values = []
+        samples = []
         for _ in range(bootstrap_repetitions):
             sampled_ids = rng.choice(unit_ids, size=len(unit_ids), replace=True)
             pieces = []
@@ -66,10 +66,8 @@ def agreement_report(
                 piece = frame[frame[item_column].eq(unit_id)].copy()
                 piece[item_column] = f"bootstrap_{position}"
                 pieces.append(piece)
-            bootstrap_values.append(
-                krippendorff_alpha_nominal(pd.concat(pieces, ignore_index=True), item_column, column)
-            )
-        valid = np.asarray([value for value in bootstrap_values if np.isfinite(value)])
+            samples.append(krippendorff_alpha_nominal(pd.concat(pieces, ignore_index=True), item_column, column))
+        valid = np.asarray([value for value in samples if np.isfinite(value)])
         results["dimensions"][column] = {
             "alpha_nominal": observed,
             "ci95_lower": float(np.percentile(valid, 2.5)) if valid.size else None,

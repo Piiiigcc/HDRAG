@@ -18,6 +18,7 @@ def _config() -> Config:
             "hierarchy": {
                 "max_static_layers": 3,
                 "min_cluster_size": 10,
+                "allow_extractive_fallback": True,
             },
             "llm": {"concurrency": 1},
         },
@@ -70,10 +71,10 @@ def test_foundation_graph_uses_manuscript_attributes_and_relation_directions() -
     assert correspondence.source_id == "u1"
 
 
-def test_single_component_is_aggregated_once(monkeypatch) -> None:
+def test_single_component_is_not_aggregated(monkeypatch) -> None:
     config = _config()
     embedder = HashingEmbedder(32)
-    entities = [Entity(f"r{index}", "review", f"review {index}") for index in range(10)]
+    entities = [Entity(f"r{index}", "review", f"review {index}") for index in range(20)]
     vectors = embedder.encode([entity.text for entity in entities])
 
     monkeypatch.setattr(
@@ -87,15 +88,10 @@ def test_single_component_is_aggregated_once(monkeypatch) -> None:
             {"components": 1, "bic": 0.0, "candidates": 1},
         ),
     )
-    monkeypatch.setattr(
-        "hdrag.knowledge._summarize_cluster",
-        lambda texts, vectors, config, summary_client, cache_key: "cluster summary",
-    )
     all_entities, _, stats = _build_hierarchy(entities, vectors, embedder, config, None)
     summaries = [entity for entity in all_entities if entity.entity_type == "cluster_summary"]
-    assert len(summaries) == 1
-    assert len(summaries[0].child_ids) == 10
-    assert len(stats) == 1
+    assert len(summaries) == 0
+    assert len(stats) == 0
 
 
 def test_relation_aggregation_does_not_copy_unchanged_endpoints() -> None:

@@ -5,37 +5,12 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import pytest
 
 from hdrag.config import Config
 from hdrag.embeddings import HashingEmbedder
 from hdrag.knowledge import KnowledgeBase
 from hdrag.retrieval import HDRAGRetriever
-from hdrag.types import Entity, LLMResult, Relation
-
-
-class SummaryClient:
-    def __init__(self) -> None:
-        self.usage_records: list[dict[str, object]] = []
-
-    def generate(self, system: str, user: str, purpose: str, cache_key: str | None = None) -> LLMResult:
-        return LLMResult(
-            content="cluster summary",
-            parsed=None,
-            valid_json=True,
-            prompt_tokens=0,
-            completion_tokens=0,
-            elapsed_seconds=0.0,
-            cached=False,
-        )
-
-
-@pytest.fixture(autouse=True)
-def summary_client(monkeypatch):
-    monkeypatch.setattr(
-        "hdrag.retrieval.create_llm_client",
-        lambda *args, **kwargs: SummaryClient(),
-    )
+from hdrag.types import Entity, Relation
 
 
 def _test_config() -> Config:
@@ -52,7 +27,7 @@ def _test_config() -> Config:
             "hierarchy": {
                 "max_static_layers": 3,
                 "max_dynamic_layers": 2,
-                "summary_backend": "test_summary",
+                "allow_extractive_fallback": True,
             },
             "retrieval": {
                 "static_similarity_threshold": 0.7,
@@ -338,5 +313,5 @@ def test_context_budget_is_strict_and_records_decisions() -> None:
     knowledge = KnowledgeBase([entity], [], embedder.encode([entity.text]), embedder.name, {})
     retriever = HDRAGRetriever(config, knowledge, embedder)
     _, trace = retriever.retrieve("hierarchical_rag", "context", pd.Timestamp("2030-02-01"), 1)
-    assert trace["context_tokens"] <= 5
+    assert trace["context_tokens_estimated"] <= 5
     assert trace["budget_decisions"]

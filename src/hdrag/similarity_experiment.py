@@ -106,7 +106,7 @@ def historical_similarity_distribution_report(
     line_colors = {"Q1": "#666666", "Median": "#D55E00", "Q3": "#666666", "Mean": "#009E73"}
     for label, value in quartiles.items():
         axes[0].axvline(value, color=line_colors[label], linestyle=line_styles[label], linewidth=1.2, label=f"{label}: {value:.3f}")
-    axes[0].set(xlabel="Maximum similarity to available reviews", ylabel="Review proportion", xlim=(0, 1))
+    axes[0].set(xlabel="Maximum similarity to available reviews", ylabel="Sample proportion", xlim=(0, 1))
     axes[0].yaxis.set_major_formatter(PercentFormatter(1.0))
     axes[0].legend(frameon=False, fontsize=7)
 
@@ -140,7 +140,7 @@ def historical_similarity_distribution_report(
             "audit_file": Path(audit_path).name,
             "rows": len(audit),
             "evidence_status": normalize_evidence_status(config.get("project", {}).get("evidence_status")),
-            "figure": "Panel a reports the overall review-proportion histogram; panel b reports the same maximum similarity by test iteration.",
+            "figure": "Panel a reports the overall sample-proportion histogram; panel b reports the same maximum similarity by test iteration.",
         },
     )
     return summary_path, pdf_path, png_path, metadata_path

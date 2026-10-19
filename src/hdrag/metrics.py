@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .utils import recorded_usage_total
+
 from typing import Any
 
 import numpy as np
@@ -147,8 +149,8 @@ def metric_row(frame: pd.DataFrame, scope: str, iteration: int | str = "all") ->
             ),
             "mean_retrieval_similarity": float(frame["retrieval_max_similarity"].dropna().mean()) if frame["retrieval_max_similarity"].notna().any() else np.nan,
             "mean_latency_seconds": float(frame["total_elapsed_seconds"].mean()),
-            "prompt_tokens": int(frame["prompt_tokens"].fillna(0).sum()),
-            "completion_tokens": int(frame["completion_tokens"].fillna(0).sum()),
+            "prompt_tokens": recorded_usage_total(frame["prompt_tokens"], preserve_missing=True),
+            "completion_tokens": recorded_usage_total(frame["completion_tokens"], preserve_missing=True),
         }
     )
     return result

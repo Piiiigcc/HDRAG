@@ -1,69 +1,97 @@
-# Methodology implementation guarantees
-
-This document summarizes the invariants enforced by the HDRAG pipeline and the metadata that connects every reported artifact to its source inputs and experiment configuration.
-
-## Data and preprocessing
-
-- Review preprocessing removes emoji and invisible characters, normalizes whitespace, validates labels, filters content-free and non-English records, and performs post-cleaning deduplication.
-- Historical reviews cannot exceed the configured historical cutoff.
-- Every test review must belong to exactly one configured temporal iteration and cannot exceed the test end date.
-- Update logs are loaded from explicit source files, validated, deduplicated, and counted in the frozen-data manifest.
-- The freeze stage records file hashes, counts, exclusions, overlap checks, preprocessing statistics, temporal boundaries, and the active evidence status.
-
-## Annotation protocol
-
-- Requirement informativeness and requirement category are audited separately.
-- Category agreement is calculated only for reviews marked positive by both annotators.
-- Disagreements require an explicit adjudication status.
-- Semantic user-story consistency uses the independently configured annotation model and requires a non-empty explanation.
+# Method and analysis contract
 
 ## Knowledge construction
 
-- Review, user-story, and update-log entities preserve their structured attributes.
-- Base relations use the declared `extracted_from`, `classified_as`, and `correspondence_with` directions.
-- Hierarchies use UMAP reduction and Gaussian mixture clustering with deterministic seeds.
-- A valid single-component cluster produces one summary; parent-only repetition terminates hierarchy growth.
-- Relation aggregation creates explicit relation context and does not duplicate identity edges.
-- Static knowledge signatures include frozen input hashes, hierarchy configuration, embedding settings, model resolution, and relevant source files.
+BGE-M3 produces L2-normalized, 1,024-dimensional CLS embeddings, retaining a maximum
+sequence length of 8,192 tokens. Retrieval uses dense vectors. UMAP coordinates
+are used only for clustering.
 
-## Temporal dynamic knowledge
+Groups are sorted by base type and indexed from zero. Groups with fewer than 20
+entities are skipped. UMAP uses cosine distance, two dimensions,
+`n_neighbors=min(15,n-1)`, `min_dist=0.1`, and seed `42+100*layer+group_index`.
+Full-covariance GMM candidates range from one to `min(50,floor(n/10))`, with five
+initializations and covariance regularization `1e-6`. Failed, nonconverged, or
+nonfinite candidates are excluded. Hard posterior-maximum assignments must give
+each component at least ten members, except the one-component candidate. Minimum
+BIC wins; ties favor fewer components. Selected one-component groups are not
+aggregated. Historical and dynamic aggregation depths are at most three and two.
+Relations require supporting child relations; three or more supports trigger an
+LLM-generated relation description.
 
-- Feedback is written only after an iteration completes.
-- Feedback from iteration *t* first becomes visible in iteration *t + 1*.
-- Iterations are applied once and in increasing order.
-- Capacity eviction operates on complete review/story records in FIFO order.
-- The final post-evaluation update is recorded separately from the evaluated iterations.
+RAPTOR has a separate frozen index, global/local UMAP-GMM soft memberships, target
+reduction dimension ten, recursive summaries, and collapsed-tree retrieval. Its
+historical leaves and annotation fields match the declared foundation inputs.
+Additional operational defaults are explicit under `raptor` in the configuration.
 
-## Retrieval and context construction
+## Retrieval and updating
 
-- Original RAG uses independent top-k retrieval over historical chunks.
-- Hierarchical RAG and HDRAG use the n-ary lowest-common-ancestor path.
-- Dynamic retrieval combines time, semantic similarity, and requirement type through configured gate weights.
-- Relation evidence is represented by explicit, capped context items.
-- Context categories are mutually exclusive and selected with deterministic priority.
-- Every dropped item receives a recorded reason.
-- Final context is constrained by both item count and tokenizer-based token budget.
-- The no-human-feedback path is equivalent to the hierarchical static path when the dynamic store is empty.
+Historical foundation retrieval uses cosine threshold `0.70` and top five. The
+dynamic gate uses time/similarity/type weights `0.30/0.50/0.20`, temporal half-life
+90 days, threshold `0.60`, and top five. Similarity is `(cosine+1)/2`; type proximity
+is `1/(1+distance)`. Same-type historical anchors require cosine `0.70`.
+Unanchored dynamic candidates can remain in context but do not seed expansion.
 
-## Evaluation and reporting
+Within each base-type group, historical seeds and accepted anchors participate in
+joint LCA tracing. Immediate parents provide fallback context. Anchors and hierarchy
+items share a cap of five; relations have a cap of three. Deduplicated serialized
+context has at most fifteen items and 1,500 tokens, excluding instructions and the
+input review.
 
-- End-to-end requirement identification, three-class categorization, and user-story semantic similarity are computed from per-review predictions.
-- Retrieval-stage statistics are derived from direct-stage traces; final-context composition is derived from mutually exclusive selected-item categories.
-- Low-similarity analysis distinguishes fixed historical knowledge from knowledge available at each temporal iteration.
-- Paired bootstrap comparisons preserve review pairing, run identity, temporal iteration, and ground-truth class strata.
-- Multiple-testing behavior is explicit in configuration and output metadata.
-- Resource summaries use recorded token usage, wall time, and knowledge-construction usage.
+Feedback becomes visible only in the next iteration. FIFO capacity is 1,000 verified
+review records with their user stories; eviction removes complete records and
+regenerates the retained dynamic hierarchy. The historical index remains frozen.
+Evaluation-period version logs are not dynamic feedback.
 
-## Artifact provenance
+## Metrics and bootstrap
 
-- Experiment, baseline, and analysis outputs carry an evidence status and deterministic signature.
-- Prediction and metric hashes are stored in adjacent metadata.
-- Experiment metadata records the resolved model ID and endpoint fingerprint.
-- Reporting commands reject missing metadata, mismatched signatures, and modified artifacts.
+Identification uses positive-class binary metrics. Classification uses end-to-end
+macro metrics over `none`, `functional`, and `non-functional`. What-component
+cosine uses all ground-truth-positive reviews, all-mpnet-base-v2 mean pooling,
+dimension 768, maximum length 384, and zero for missed/invalid outputs.
+Across-run standard deviations use `ddof=1`.
 
-## Verification
+Each of 10,000 bootstrap replicates samples review IDs with replacement inside
+iteration-by-ground-truth-label strata, preserving sizes. One review vector is
+shared across paired methods and all three recorded runs. Metric differences are
+recomputed per run and averaged. Runs are fixed. Comparisons are HDRAG minus
+Hierarchical RAG, HDRAG minus Dynamic RAG, and Hierarchical RAG minus Static RAG.
+Percentile confidence limits are the 2.5th and 97.5th percentiles. With `B`
+replicates and differences `d`, the unadjusted two-sided tail calculation is:
 
-```bash
-pytest
-python -m compileall -q src tests
+```text
+p_lower = (1 + count(d <= 0)) / (B + 1)
+p_upper = (1 + count(d >= 0)) / (B + 1)
+p_two_sided = min(1, 2 * min(p_lower, p_upper))
 ```
+
+Observed table cells and target p-values are not inputs to this calculation.
+
+## Prior-review and human analyses
+
+Prior-review similarity encodes preprocessed review content only. Candidates are
+frozen historical reviews plus all completed prior-iteration reviews, independently
+of FIFO eviction. Current/future iterations, user stories, categories, summaries,
+and version logs are excluded. Mutually exclusive intervals are `<0.80`,
+`[0.80,0.85)`, `[0.85,0.90)`, `[0.90,0.95)`, and `>=0.95`. Each method and run shares
+the interval assignment; interval metrics are recomputed within each run.
+
+Human assessment fixes one run before stratified sampling by iteration and positive
+category. Two evaluators independently rate blinded outputs on correctness/faithfulness,
+coverage, and actionability using scores zero to two. Means and sample deviations
+use per-review two-rater averages; distributions use individual ratings; linearly
+weighted kappa uses paired outputs pooled across methods. Missing ratings are not
+imputed.
+
+## Resource and configuration accounting
+
+Input/output usage records full provider-reported request tokens. Input includes
+instructions, the target review, and retrieved context. Missing, negative, nonfinite,
+or fractional token counts prevent aggregation. Each run is normalized to 1,000
+reviews before averaging across runs. Inference seconds sum recorded request
+elapsed time. Construction and dynamic maintenance are separate stages. Label
+corrections count unique identification/category errors, divided by evaluated reviews.
+
+Task inference requests temperature `0.2`, top-p `1.0`, and maximum output length
+4,096; aggregation requests temperature `0.1`. Sampling controls are explicit in
+each request. Provider rejection never triggers automatic parameter changes.
+Dataset-specific bindings and operational settings are supplied privately.

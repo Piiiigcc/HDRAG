@@ -64,9 +64,16 @@ def compute_similarity_audit(config: Config, embedder: TextEmbedder | None = Non
         output.with_suffix(".metadata.json"),
         {
             "embedding_model": embedder.name,
+            "embedding_artifact": embedder.metadata(),
+            "input_field": "comment (raw review content only)",
+            "normalization": "L2; cosine clipped to [-1,1]",
+            "fifo_applies_to_analysis_pool": False,
+            "same_pool_for_all_methods_and_runs": True,
+            "excluded_objects": ["current/future iteration", "user stories", "summaries", "categories", "version logs"],
             "fixed_scope": "all frozen historical reviews only",
             "adaptive_scope": "frozen history plus verified reviews from completed prior iterations",
             "rows": len(audit),
+            "artifact_sha256": {output.name: file_sha256(output)},
             "evidence_status": normalize_evidence_status(config.get("project", {}).get("evidence_status")),
         },
     )
@@ -155,17 +162,17 @@ def manuscript_retrieval_tables(predictions: pd.DataFrame) -> tuple[pd.DataFrame
     table11_rows: list[dict[str, Any]] = []
     table12_rows: list[dict[str, Any]] = []
     grouping = ["model", "method", "run"]
-    additional_categories = {"anchor", "lca", "intermediate", "nearest_parent", "relation", "hierarchy"}
+    additional_categories = {"anchor", "lca", "intermediate", "parent_fallback", "relation", "hierarchy"}
     for keys, group in predictions.groupby(grouping, dropna=False, sort=True):
         identifiers = dict(zip(grouping, keys, strict=True))
         traces = [json.loads(value) for value in group["retrieval_trace"]]
         stage_specs: list[tuple[str, str, str]] = []
         method = str(identifiers["method"])
-        if method not in {"original_rag", "hierarchical_rag", "dynamic_rag", "hdrag"}:
+        if method not in {"original_rag", "static_rag", "hierarchical_rag", "dynamic_rag", "hdrag"}:
             continue
         if method == "original_rag":
             stage_specs.append(("historical_chunks", "direct_retrieval", "thresholded_top_k"))
-        elif method in {"hierarchical_rag", "dynamic_rag", "hdrag"}:
+        elif method in {"static_rag", "hierarchical_rag", "dynamic_rag", "hdrag"}:
             stage_specs.append(("static_foundation", "foundation_layer_seeds", "thresholded_top_k"))
         if method in {"dynamic_rag", "hdrag"}:
             stage_specs.append(("dynamic", "gated_dynamic_candidates", "gated_dynamic_candidates"))

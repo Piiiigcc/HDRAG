@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
+import os
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -44,16 +45,21 @@ class Config:
 
 
 def load_config(path: str | Path = "configs/default.yaml", root: str | Path | None = None) -> Config:
-    source = Path(path).resolve()
     project_root = Path(root).resolve() if root else Path.cwd().resolve()
     try:
         from dotenv import load_dotenv
 
         load_dotenv(project_root / ".env", override=False)
     except ImportError:
-        # Shell-provided environment variables remain available without python-dotenv.
+        # `python-dotenv` is included in the formal LLM dependencies. Base-only
+        # smoke environments can still provide variables through the shell.
         pass
     default_path = project_root / "configs" / "default.yaml"
+    requested = Path(path)
+    if not requested.is_absolute():
+        requested = project_root / requested
+    private_path = os.getenv("HDRAG_PRIVATE_CONFIG", "").strip()
+    source = Path(private_path).expanduser().resolve() if private_path and requested.resolve() == default_path.resolve() else requested.resolve()
     with default_path.open("r", encoding="utf-8") as handle:
         default = yaml.safe_load(handle) or {}
     if source == default_path.resolve():

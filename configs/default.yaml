@@ -1,23 +1,29 @@
+# Public method settings only. Dataset bindings and endpoint configuration are private.
 project:
   seed: 42
   output_root: outputs
   cache_root: cache
   frozen_data_dir: data/frozen
-
 preprocessing:
-  min_ascii_letter_ratio: 0.70
-
+  mode: enforce
+  min_ascii_letter_ratio: REQUIRED
 annotation:
   semantic_consistency_model: qwen3_32b
-
 embeddings:
   backend: sentence_transformers
   retrieval_model: BAAI/bge-m3
   evaluation_model: sentence-transformers/all-mpnet-base-v2
+  retrieval_max_seq_length: 8192
+  retrieval_dimension: 1024
+  retrieval_pooling: cls
+  evaluation_max_seq_length: 384
+  evaluation_dimension: 768
+  evaluation_pooling: mean
+  retrieval_revision: null
+  evaluation_revision: null
   device: auto
-  batch_size: 64
+  batch_size: REQUIRED
   normalize: true
-
 hierarchy:
   max_static_layers: 3
   max_dynamic_layers: 2
@@ -29,14 +35,14 @@ hierarchy:
   umap_metric: cosine
   gmm_covariance_type: full
   gmm_n_init: 5
-  gmm_reg_covar: 1.0e-6
+  gmm_reg_covar: 1.0e-06
   summary_backend: qwen3_32b
   summary_input_token_budget: 12000
   summary_batch_max_items: 80
-
+  allow_extractive_fallback: false
 retrieval:
-  static_similarity_threshold: 0.70
-  dynamic_gate_threshold: 0.60
+  static_similarity_threshold: 0.7
+  dynamic_gate_threshold: 0.6
   static_top_k: 5
   dynamic_top_k: 5
   hierarchy_expansion_top_k: 5
@@ -47,15 +53,18 @@ retrieval:
   original_chunk_words: 200
   original_chunk_overlap_words: 20
   original_top_k: 5
+  original_similarity_threshold: null
   dynamic_capacity_records: 1000
   time_half_life_days: 90
-  gate_weights: {time: 0.3, similarity: 0.5, type: 0.2}
-
+  gate_weights:
+    time: 0.3
+    similarity: 0.5
+    type: 0.2
 llm:
-  concurrency: 8
-  global_concurrency: 16
-  retries: 4
-  timeout_seconds: 180
+  concurrency: REQUIRED
+  global_concurrency: REQUIRED
+  retries: REQUIRED
+  timeout_seconds: REQUIRED
   temperature: 0.2
   top_p: 1.0
   max_output_tokens: 4096
@@ -69,24 +78,27 @@ llm:
       model_id_env: GPT5_MODEL_ID
       api_style: responses
       api_key_env: OPENAI_API_KEY
+      base_url: null
       base_url_env: OPENAI_BASE_URL
       structured_output: json_schema
-      send_sampling_parameters: false
+      send_sampling_parameters: true
     gpt5_mini:
       backend: openai
       model_id: gpt-5-mini-2025-08-07
       model_id_env: GPT5_MINI_MODEL_ID
       api_style: responses
       api_key_env: OPENAI_API_KEY
+      base_url: null
       base_url_env: OPENAI_BASE_URL
       structured_output: json_schema
-      send_sampling_parameters: false
+      send_sampling_parameters: true
     qwen3_32b:
       backend: openai_compatible
       model_id: Qwen/Qwen3-32B
       model_id_env: QWEN3_32B_MODEL_ID
       api_style: chat
       api_key_env: QWEN_API_KEY
+      base_url: null
       base_url_env: QWEN_BASE_URL
       structured_output: json_object
       send_sampling_parameters: true
@@ -96,56 +108,128 @@ llm:
       model_id_env: QWEN3_14B_MODEL_ID
       api_style: chat
       api_key_env: QWEN_API_KEY
+      base_url: null
       base_url_env: QWEN_BASE_URL
       structured_output: json_object
       send_sampling_parameters: true
-
 experiments:
   parallel_jobs: 1
-  methods: [structured_prompt, original_rag, hierarchical_rag, dynamic_rag, hdrag]
+  methods:
+  - structured_prompt
+  - original_rag
+  - static_rag
+  - raptor
+  - hierarchical_rag
+  - dynamic_rag
+  - hdrag
   human_loop_off_method: hdrag_no_human_feedback
-  models: [gpt5, gpt5_mini, qwen3_32b, qwen3_14b]
-  runs: [1, 2, 3]
+  models:
+  - gpt5
+  - gpt5_mini
+  - qwen3_32b
+  - qwen3_14b
+  runs:
+  - 1
+  - 2
+  - 3
   force_generation_on_ground_truth_positive: false
   invalid_output_policy: zero_score
   exact_duplicate_sensitivity: true
-
 supervised:
-  validation_fraction: 0.20
-  seeds: [42, 43, 44]
-  svm_c_values: [0.1, 1.0, 10.0]
-  svm_class_weights: [none, balanced]
-  word_ngram_range: [1, 2]
-  char_ngram_range: [3, 5]
-  word_max_features: 100000
-  char_max_features: 100000
-  bert_checkpoint: bert-base-uncased
-  bert_epochs: 5
-  bert_learning_rate: 2.0e-5
-  bert_batch_size: 16
-  bert_gradient_accumulation_steps: 1
-  bert_mps_empty_cache_steps: 0
-  bert_torch_num_threads: 4
-  bert_dataloader_num_workers: 0
-  bert_dataloader_prefetch_factor: 2
+  validation_fraction: REQUIRED
+  seeds:
+  - 42
+  - 43
+  - 44
+  svm_c_values:
+  - REQUIRED
+  svm_class_weights:
+  - REQUIRED
+  word_ngram_range:
+  - REQUIRED
+  - REQUIRED
+  char_ngram_range:
+  - REQUIRED
+  - REQUIRED
+  word_max_features: REQUIRED
+  char_max_features: REQUIRED
+  bert_checkpoint: REQUIRED
+  bert_epochs: REQUIRED
+  bert_learning_rate: REQUIRED
+  bert_batch_size: REQUIRED
+  bert_gradient_accumulation_steps: REQUIRED
+  bert_mps_empty_cache_steps: REQUIRED
+  bert_torch_num_threads: REQUIRED
+  bert_dataloader_num_workers: REQUIRED
+  bert_dataloader_prefetch_factor: REQUIRED
   bert_resume_from_checkpoint: false
-  bert_max_length: 256
-  bert_weight_decay: 0.01
-  bert_early_stopping_patience: 2
+  bert_max_length: REQUIRED
+  bert_weight_decay: REQUIRED
+  bert_early_stopping_patience: REQUIRED
   bert_retrain_full_history: true
-
 analysis:
   gate_sensitivity_model: qwen3_32b
-  gate_sensitivity_reference_weight_set: primary
-  similarity_thresholds: [0.30, 0.50, 0.70]
+  gate_sensitivity_reference_weight_set: W3
+  similarity_thresholds:
+  - 0.8
+  - 0.85
+  - 0.9
+  - 0.95
   low_similarity_primary_scope: adaptive_available
   bootstrap_repetitions: 10000
   bootstrap_seed: 42
-  bootstrap_resample_runs: true
+  bootstrap_resample_runs: false
   multiple_testing: none
   multiple_testing_family: all
+  what_proxy_review_threshold: REQUIRED
   gate_sensitivity:
-    primary: {time: 0.3, similarity: 0.5, type: 0.2}
-    balanced: {time: 0.333333, similarity: 0.333334, type: 0.333333}
-    recency_emphasis: {time: 0.5, similarity: 0.3, type: 0.2}
-    similarity_emphasis: {time: 0.2, similarity: 0.6, type: 0.2}
+    W1:
+      time: 0.1
+      similarity: 0.7
+      type: 0.2
+    W2:
+      time: 0.2
+      similarity: 0.6
+      type: 0.2
+    W3:
+      time: 0.3
+      similarity: 0.5
+      type: 0.2
+    W4:
+      time: 0.4
+      similarity: 0.4
+      type: 0.2
+    W5:
+      time: 0.5
+      similarity: 0.3
+      type: 0.2
+    W6:
+      time: 0.3
+      similarity: 0.6
+      type: 0.1
+    W7:
+      time: 0.3
+      similarity: 0.4
+      type: 0.3
+  similarity_intervals:
+  - 0.8
+  - 0.85
+  - 0.9
+  - 0.95
+  bootstrap_p_value_method: doubled_sign_add_one
+raptor:
+  reduction_dimension: 10
+  max_layers: 5
+  max_components: 50
+  soft_membership_threshold: 0.1
+  global_neighbors: sqrt
+  local_neighbors: 10
+  umap_min_dist: 0.1
+  gmm_covariance_type: full
+  gmm_n_init: 1
+  gmm_reg_covar: 1.0e-06
+  max_cluster_tokens: 3500
+  max_recluster_depth: 8
+  tokenizer: cl100k_base
+  top_k: 5
+  seed: 42

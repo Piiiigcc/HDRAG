@@ -8,7 +8,7 @@ from typing import Any
 
 from .config import Config
 from .data import freeze_data
-from .llm import create_llm_client, resolve_base_url, resolve_model_id
+from .llm import create_llm_client, resolve_base_url, resolve_model_id, validate_sampling_compatibility
 from .metrics import normalize_prediction
 from .prompts import classification_prompt
 from .provenance import normalize_evidence_status
@@ -19,6 +19,24 @@ def validate_project(config: Config, formal: bool = False) -> dict[str, Any]:
     errors: list[str] = []
     warnings: list[str] = []
     checks: dict[str, Any] = {}
+    data = config.get("data", {})
+    required_bindings = ["historical_reviews", "historical_update_logs", "test_reviews",
+                         "historical_cutoff", "test_end", "iterations", "verified_counts", "source_columns"]
+    missing = [name for name in required_bindings if not data.get(name)]
+    if missing:
+        report = {"ok": False, "formal": formal,
+                  "errors": ["Private data configuration is incomplete: " + ", ".join(missing)],
+                  "warnings": [], "checks": {"private_configuration_present": False}}
+        write_json(config.path("project", "output_root") / "validation_report.json", report)
+        return report
+    def unresolved(value: Any, prefix: str = "") -> list[str]:
+        if isinstance(value, dict):
+            return [path for key, item in value.items() for path in unresolved(item, f"{prefix}.{key}".strip("."))]
+        if isinstance(value, list):
+            return [path for index, item in enumerate(value) for path in unresolved(item, f"{prefix}[{index}]")]
+        return [prefix] if isinstance(value, str) and value.startswith("REQUIRED") else []
+    if formal:
+        errors.extend("Unresolved private setting: " + name for name in unresolved(config.raw))
     try:
         evidence_status = normalize_evidence_status(config.get("project", {}).get("evidence_status"))
         checks["project.evidence_status"] = evidence_status
@@ -26,19 +44,12 @@ def validate_project(config: Config, formal: bool = False) -> dict[str, Any]:
             errors.append("Formal manuscript runs require project.evidence_status=OBSERVED_FORMAL.")
     except ValueError as exc:
         errors.append(str(exc))
-    data_config = config.get("data")
-    if not isinstance(data_config, dict):
-        errors.append("A private configuration overlay must define the data section.")
-    else:
-        for key in ["historical_reviews", "historical_update_logs", "test_reviews"]:
-            if not data_config.get(key):
-                errors.append(f"Private configuration is missing data.{key}.")
-                continue
-            path = config.path("data", key)
-            checks[f"data.{key}"] = {"file_name": path.name, "exists": path.exists()}
-            if not path.exists():
-                errors.append(f"Missing data file: {path}")
-    if not errors and isinstance(data_config, dict):
+    for key in ["historical_reviews", "historical_update_logs", "test_reviews"]:
+        path = config.path("data", key)
+        checks[f"data.{key}"] = {"file_name": path.name, "exists": path.exists()}
+        if not path.exists():
+            errors.append(f"Missing data file: {path}")
+    if not errors:
         try:
             frozen = freeze_data(config)
             checks["data_freeze"] = {"ok": True, "manifest": str(frozen.manifest)}
@@ -50,6 +61,7 @@ def validate_project(config: Config, formal: bool = False) -> dict[str, Any]:
             "sentence_transformers": "embeddings",
             "umap": "embeddings",
             "openai": "llm",
+            "tiktoken": "llm",
             "torch": "bert",
             "transformers": "bert",
             "accelerate": "bert",
@@ -61,6 +73,10 @@ def validate_project(config: Config, formal: bool = False) -> dict[str, Any]:
                 errors.append(f"Formal mode requires Python package `{package}`; install `pip install -e '.[{extra}]'`.")
     for model_name in config["experiments"]["models"]:
         model = config["llm"]["models"][model_name]
+        if model["backend"] == "mock":
+            if formal:
+                errors.append(f"Formal experiment may not use mock model `{model_name}`.")
+            continue
         api_key_env = model.get("api_key_env")
         if api_key_env and not os.getenv(api_key_env):
             errors.append(f"Environment variable {api_key_env} is not set for {model_name}.")
@@ -85,19 +101,39 @@ def validate_project(config: Config, formal: bool = False) -> dict[str, Any]:
             "model_id": resolved_model_id,
             "api_style": model.get("api_style", "chat"),
         }
+        if not model.get("access_date"):
+            warnings.append(f"llm.models.{model_name}.access_date is unset; record it before reporting reproducibility.")
+        if formal and model.get("send_sampling_parameters") is not True:
+            errors.append(f"Formal inference requires explicit sampling parameters for {model_name}.")
+        try:
+            validate_sampling_compatibility(model)
+        except (ValueError, RuntimeError) as exc:
+            errors.append(f"Sampling configuration for {model_name}: {exc}")
+        if model.get("input_price_per_million") is None or model.get("output_price_per_million") is None:
+            warnings.append(f"Prices for {model_name} are unset; API cost fields will remain NA.")
     checks["hardware"] = {"machine": platform.machine(), "platform": platform.platform()}
     summary_backend = config["hierarchy"].get("summary_backend")
     if formal and summary_backend not in config["llm"]["models"]:
         errors.append(f"Hierarchy summary model `{summary_backend}` is not configured.")
     if formal:
-        required_values = {
+        expected_values = {
             "project.seed": (config["project"].get("seed"), 42),
+            "preprocessing.mode": (config.get("preprocessing", {}).get("mode"), "enforce"),
             "embeddings.backend": (config["embeddings"].get("backend"), "sentence_transformers"),
             "embeddings.retrieval_model": (str(config["embeddings"].get("retrieval_model", "")).casefold(), "baai/bge-m3"),
             "embeddings.evaluation_model": (
                 str(config["embeddings"].get("evaluation_model", "")).casefold(),
                 "sentence-transformers/all-mpnet-base-v2",
             ),
+            "embeddings.retrieval_dimension": (config["embeddings"].get("retrieval_dimension"), 1024),
+            "embeddings.retrieval_pooling": (config["embeddings"].get("retrieval_pooling"), "cls"),
+            "embeddings.retrieval_max_seq_length": (config["embeddings"].get("retrieval_max_seq_length"), 8192),
+            "embeddings.evaluation_dimension": (config["embeddings"].get("evaluation_dimension"), 768),
+            "embeddings.evaluation_pooling": (config["embeddings"].get("evaluation_pooling"), "mean"),
+            "embeddings.evaluation_max_seq_length": (config["embeddings"].get("evaluation_max_seq_length"), 384),
+            "raptor.reduction_dimension": (config.get("raptor", {}).get("reduction_dimension"), 10),
+            "raptor.soft_membership_threshold": (config.get("raptor", {}).get("soft_membership_threshold"), 0.1),
+            "raptor.top_k": (config.get("raptor", {}).get("top_k"), 5),
             "embeddings.normalize": (config["embeddings"].get("normalize"), True),
             "hierarchy.max_static_layers": (config["hierarchy"].get("max_static_layers"), 3),
             "hierarchy.max_dynamic_layers": (config["hierarchy"].get("max_dynamic_layers"), 2),
@@ -108,6 +144,10 @@ def validate_project(config: Config, formal: bool = False) -> dict[str, Any]:
             "hierarchy.umap_metric": (config["hierarchy"].get("umap_metric"), "cosine"),
             "hierarchy.gmm_covariance_type": (config["hierarchy"].get("gmm_covariance_type"), "full"),
             "hierarchy.gmm_n_init": (config["hierarchy"].get("gmm_n_init"), 5),
+            "hierarchy.allow_extractive_fallback": (
+                config["hierarchy"].get("allow_extractive_fallback"),
+                False,
+            ),
             "retrieval.static_similarity_threshold": (config["retrieval"].get("static_similarity_threshold"), 0.70),
             "retrieval.dynamic_gate_threshold": (config["retrieval"].get("dynamic_gate_threshold"), 0.60),
             "retrieval.static_top_k": (config["retrieval"].get("static_top_k"), 5),
@@ -131,6 +171,9 @@ def validate_project(config: Config, formal: bool = False) -> dict[str, Any]:
                 config["analysis"].get("low_similarity_primary_scope"),
                 "adaptive_available",
             ),
+            "analysis.bootstrap_resample_runs": (config["analysis"].get("bootstrap_resample_runs"), False),
+            "hierarchy.umap_min_dist": (config["hierarchy"].get("umap_min_dist"), 0.1),
+            "hierarchy.gmm_reg_covar": (config["hierarchy"].get("gmm_reg_covar"), 1e-6),
             "analysis.bootstrap_repetitions": (config["analysis"].get("bootstrap_repetitions"), 10000),
             "analysis.multiple_testing": (config["analysis"].get("multiple_testing"), "none"),
             "experiments.force_generation_on_ground_truth_positive": (
@@ -138,25 +181,25 @@ def validate_project(config: Config, formal: bool = False) -> dict[str, Any]:
                 False,
             ),
         }
-        for name, (actual, required_value) in required_values.items():
-            if actual != required_value:
-                errors.append(f"Formal manuscript profile requires {name}={required_value!r}; found {actual!r}.")
+        for name, (actual, expected_value) in expected_values.items():
+            if actual != expected_value:
+                errors.append(f"Formal manuscript profile requires {name}={expected_value!r}; found {actual!r}.")
         try:
             weights = {key: float(value) for key, value in config["retrieval"].get("gate_weights", {}).items()}
         except (TypeError, ValueError):
             weights = {}
         if weights != {"time": 0.3, "similarity": 0.5, "type": 0.2}:
             errors.append(f"Formal manuscript profile requires gate weights 0.3/0.5/0.2; found {weights}.")
-        if len(config["experiments"].get("runs", [])) != 3:
+        expected_methods = {"structured_prompt", "original_rag", "static_rag", "raptor", "hierarchical_rag", "dynamic_rag", "hdrag"}
+        if set(config["experiments"].get("methods", [])) != expected_methods:
+            errors.append("Formal configured study matrix requires all seven configured methods, including Static RAG and RAPTOR.")
+        if list(config["experiments"].get("runs", [])) != [1,2,3]:
             errors.append("Formal manuscript profile requires exactly three independent LLM runs.")
         if list(config["supervised"].get("seeds", [])) != [42, 43, 44]:
             errors.append("Formal manuscript profile requires supervised seeds [42, 43, 44].")
-        iteration_ids = [
-            int(item.get("id", -1))
-            for item in (data_config or {}).get("iterations", [])
-        ]
-        if iteration_ids != list(range(1, 9)):
-            errors.append(f"Formal manuscript profile requires iteration IDs 1..8; found {iteration_ids}.")
+        iteration_ids = [int(item.get("id", -1)) for item in config["data"].get("iterations", [])]
+        if not iteration_ids or iteration_ids != list(range(1, len(iteration_ids) + 1)):
+            errors.append("Private temporal iterations must have consecutive IDs starting at one.")
         configured_model_ids: set[str] = set()
         for model_name in config["experiments"].get("models", []):
             try:
@@ -191,15 +234,18 @@ def validate_project(config: Config, formal: bool = False) -> dict[str, Any]:
 
 def check_api_endpoints(config: Config) -> dict[str, Any]:
     results: dict[str, Any] = {}
-    review = str(config.get("validation", {}).get("api_check_review", "")).strip()
-    if not review:
-        raise ValueError("Private configuration must define validation.api_check_review")
+    review = config.get("validation", {}).get("api_check_review")
+    if not isinstance(review, str) or not review.strip() or review.strip() == "REQUIRED":
+        raise ValueError("Set validation.api_check_review in the private configuration before calling an endpoint")
     system, user = classification_prompt(
         review,
         [],
+        application_name=config.get("prompts", {}).get("application_name"),
     )
     for model_name in config["experiments"]["models"]:
         model = config["llm"]["models"][model_name]
+        if model["backend"] == "mock":
+            continue
         try:
             client = create_llm_client(config, model_name)
             client.cache_enabled = False

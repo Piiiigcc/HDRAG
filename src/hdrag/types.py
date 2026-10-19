@@ -19,6 +19,7 @@ class Entity:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "Entity":
         return cls(**value)

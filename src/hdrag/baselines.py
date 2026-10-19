@@ -116,8 +116,7 @@ def _select_svm(
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     rows: list[dict[str, Any]] = []
     for c_value in config["supervised"]["svm_c_values"]:
-        for configured_weight in config["supervised"]["svm_class_weights"]:
-            class_weight = None if str(configured_weight).casefold() == "none" else configured_weight
+        for class_weight in config["supervised"]["svm_class_weights"]:
             pipeline = _svm_pipeline(config, float(c_value), class_weight, seed)
             pipeline.fit(train["comment"], train[label_column])
             prediction = pipeline.predict(validation["comment"])

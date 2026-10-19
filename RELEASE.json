@@ -1,0 +1,11 @@
+{
+  "version": "0.3.0",
+  "tag": "v0.3.0",
+  "scope": ["static foundation retrieval", "independent RAPTOR baseline",
+    "fixed-run paired review bootstrap", "exclusive prior-review intervals",
+    "human-output assessment", "label-error and request-resource accounting"],
+  "public_content": "source, method configuration, documentation, artificial tests",
+  "dataset_content_included": false,
+  "experimental_results_included": false,
+  "private_configuration_included": false
+}

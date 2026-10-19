@@ -6,6 +6,8 @@ from typing import Iterable
 from .utils import file_sha256, read_json
 
 
+_DISALLOWED_PATH_MARKERS = {"inferred", "not_observed", "synthetic", "mock"}
+_OBSERVED_STATUSES = {"OBSERVED", "OBSERVED_PILOT", "OBSERVED_PROJECT_RUN", "OBSERVED_FORMAL"}
 _FORMAL_STATUSES = {"OBSERVED_FORMAL"}
 
 
@@ -18,6 +20,10 @@ def assert_observed_artifacts(
     rejected: list[str] = []
     for raw_path in paths:
         path = Path(raw_path).resolve()
+        rendered = str(path).casefold()
+        if any(marker in rendered for marker in _DISALLOWED_PATH_MARKERS):
+            rejected.append(f"{path} (path indicates non-observed evidence)")
+            continue
         metadata_found = False
         for metadata_name in (
             "run_metadata.json",
@@ -58,13 +64,13 @@ def assert_observed_artifacts(
             rejected.append(f"{path} (missing evidence metadata)")
     if rejected:
         raise ValueError(
-            "Unverified artifacts cannot be used for empirical tables, costs, or confirmatory tests: "
+            "Non-observed or unverified artifacts cannot be used for empirical tables, costs, or confirmatory tests: "
             + "; ".join(rejected)
         )
 
 
 def normalize_evidence_status(value: object) -> str:
-    status = str(value or "MISSING").strip().upper()
-    if status not in _FORMAL_STATUSES:
-        raise ValueError("project.evidence_status must be OBSERVED_FORMAL")
+    status = str(value or "UNSPECIFIED").strip().upper()
+    if status not in _OBSERVED_STATUSES | {"SYNTHETIC", "PLANNING", "UNSPECIFIED"}:
+        raise ValueError(f"Unsupported evidence_status: {status}")
     return status
